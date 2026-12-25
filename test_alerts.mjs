@@ -55,9 +55,9 @@ test('high fees and no change stay quiet, across restarts, with one issue', asyn
 
 test('low fees alert once per dip, even after a restart', async () => {
   const gh = fakeGitHub();
-  for (const mult of [14, 13.9, 9, 15, 13, 21, 12]) await run(gh).cycleStart({ mult, free: stuck });
+  for (const mult of [25, 24.9, 9, 26, 13, 31, 12]) await run(gh).cycleStart({ mult, free: stuck });
   assert.equal(gh.comments.length, 2);
-  assert.match(gh.comments[0], /Fees dropped to 13\.9x/);
+  assert.match(gh.comments[0], /Fees dropped to 24\.9x/);
   assert.match(gh.comments[1], /Fees dropped to 12\.0x/);
 });
 
@@ -118,17 +118,17 @@ test('GitHub being down never throws, and the alert is sent later', async () => 
 test('an unsent alert survives a runner restart', async () => {
   const gh = fakeGitHub();
   gh.failComments = true;
-  await run(gh).cycleStart({ mult: 9, free: stuck });
+  await run(gh).cycleStart({ mult: 20, free: stuck });
   assert.equal(parseState(gh.issues[0].body).outbox.length, 1);
   gh.failComments = false;
-  await run(gh).cycleStart({ mult: 9, free: stuck });
+  await run(gh).cycleStart({ mult: 20, free: stuck });
   assert.equal(gh.comments.length, 1);
 });
 
 test('ignores a look-alike issue opened by someone else', async () => {
   const gh = fakeGitHub();
   gh.issues.push({ number: 1, title: 'Fleet alerts', body: '', user: { login: 'stranger' } });
-  await run(gh).cycleStart({ mult: 9, free: stuck });
+  await run(gh).cycleStart({ mult: 20, free: stuck });
   assert.equal(gh.issues.length, 2);
 });
 

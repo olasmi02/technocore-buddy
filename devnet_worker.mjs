@@ -56,27 +56,49 @@ const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
 // Alpha, the channel's own agent, and no FLOP moves between our wallets. The helper keeps the existential
 // deposit plus a small margin and never pays a peak-time fee above the cap.
 const HELPER_KEEP_FLOP = EXISTENTIAL_DEPOSIT_FLOP + 0.005;
-const HELPER_MAX_FEE_FLOP = 0.2;
+// Enough for a timeout up to ~32x. A refund is only paid for when its fee is below 90% of the escrow it returns.
+const HELPER_MAX_FEE_FLOP = 0.45;
+const REFUND_WORTH_RATIO = 0.9;
+// Fees scale with the multiplier: a timeout ~0.0135 FLOP per 1x, a transfer ~0.0022 per 1x (measured Dec 16).
+const TIMEOUT_FEE_AT_1X_FLOP = 0.014;
+const timeoutFeeFor = (mult) => TIMEOUT_FEE_AT_1X_FLOP * Math.max(1, mult ?? FUNDED_MAX_FEE_MULTIPLIER);
 // The faucet refills a wallet (10 FLOP) only after >= 0.425 FLOP of settled miner-paid spend since its
 // last grant. So Delta runs one session when its reserve drops below this, to unlock the next refill, and
 // runs none while the reserve is above it.
 const HELPER_RESERVE_REFILL_BELOW_FLOP = 3;
-// Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
-// fee is ~0.014 FLOP at 1x but ~0.57 at 51x. Sessions open at up to 10x (~0.13 FLOP opening fee);
-// the escrow and keep-aside checks still apply.
-const SESSION_MAX_FEE_MULTIPLIER = 10;
-// Low-fee windows can be short. While fees are near the session gate, check every 5 minutes instead of 15.
-const FAST_CHECK_BELOW_MULT = 15;
+// Fee gate (user decision, 2026-12-25). A settled session earns a refill of 2x its gross spend, at least 10 FLOP,
+// so one session pays for itself even at 100x (~0.5 escrow + ~1.2 opening fee). Below 10x happened once in the week
+// to Dec 20, so: a wallet without a refill opens at up to 25x, with Delta holding the refund fee in case it fails.
+// A wallet holding FUNDED_AT_FLOP or more opens at any fee, keeping its own refund fee aside.
+const BOOTSTRAP_MAX_FEE_MULTIPLIER = 25;
+const FUNDED_MAX_FEE_MULTIPLIER = 100;
+const FUNDED_AT_FLOP = 4;
+export const sessionMaxMult = (freeFlop) => (freeFlop >= FUNDED_AT_FLOP ? FUNDED_MAX_FEE_MULTIPLIER : BOOTSTRAP_MAX_FEE_MULTIPLIER);
+// Low-fee windows can be short. While fees are near the bootstrap gate, check every 5 minutes instead of 15.
+const FAST_CHECK_BELOW_MULT = 30;
 const FAST_CHECK_MINUTES = 5;
 // A miner with no fresh offer refuses before anything is submitted, at no cost, so try more of them.
 const MAX_MINERS_PER_WALLET = 10;
-const maxMultFor = (_item) => SESSION_MAX_FEE_MULTIPLIER;
+const maxMultFor = (item) => item.maxMult ?? BOOTSTRAP_MAX_FEE_MULTIPLIER;
+// Everything a wallet must hold to open one session: escrow, the opening fee, its own refund fee when it has no
+// helper behind it, and any rescue fund a helper keeps for Alpha.
+export const sessionCostFlop = (item, mult, escrow) =>
+  escrow + feeReserveFor(mult) + (item.selfRescue ? timeoutFeeFor(mult) : 0) + (item.rescueFund || 0);
 
-// Delta -> Alpha top-up (user decision, 2026-12-13). When Alpha has no open channel of its own and is
-// short of one session at up to 10x fees, Delta sends just the shortfall. Delta keeps its rescue fund,
-// and never pays a transfer fee above the cap. Disclosed on flop-labs/network#3519.
-const ALPHA_SESSION_TARGET_FLOP = 0.68; // 0.502 escrow + ~0.142 fee reserve at 10x + margin
+// Delta -> Alpha top-up (user decision, 2026-12-13; sized to the live fee since 2026-12-25). When Alpha has no open
+// channel and fees are at or below the bootstrap gate, Delta sends just what Alpha lacks for one session at today's
+// fee, and keeps enough to pay that session's refund fee if it fails. Disclosed on flop-labs/network#3519.
 const TOPUP_MIN_FLOP = 0.02;
+const SESSION_MARGIN_FLOP = 0.01;
+export function bootstrapTopUp({ mult, targetFree, helperFree, transferFee }) {
+  if (mult == null || mult > BOOTSTRAP_MAX_FEE_MULTIPLIER) return { send: 0, reason: 'fees' };
+  const goal = MIN_REFILL_SPEND_FLOP + feeReserveFor(mult) + SESSION_MARGIN_FLOP;
+  const need = Math.round((goal - targetFree) * 1e4) / 1e4;
+  if (need < TOPUP_MIN_FLOP) return { send: 0, reason: 'enough' };
+  const keep = Math.round((HELPER_KEEP_FLOP + timeoutFeeFor(mult)) * 1e4) / 1e4;
+  if (helperFree - transferFee - need < keep) return { send: 0, reason: 'short', need, keep };
+  return { send: need, keep };
+}
 const TOPUP_MAX_FEE_FLOP = 0.1;
 // User decision (2026-12-14): once Delta holds a refill (>= 8 FLOP), it tops Alpha up to 5 FLOP so Alpha can
 // keep running sessions. Delta only reaches 8 again after its next refill, so this is one top-up per refill.
@@ -214,13 +236,17 @@ export async function recoverExpiredChannels(api, pair, history, helpers = []) {
       }
       const tx = api.tx.computeChannel.timeout(id);
       const feeFlop = Number(BigInt((await tx.paymentInfo(pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
+      if (feeFlop >= escrow * REFUND_WORTH_RATIO) {
+        log(`[Recovery] Channel ${id.slice(0, 12)}... expired with ${escrow} FLOP escrow; the ~${feeFlop} FLOP timeout fee would cost nearly as much as it returns. Waiting for lower fees.`);
+        continue;
+      }
       const { freeFlop } = await getFreeFlop(api, pair.address);
       if (freeFlop < feeFlop + EXISTENTIAL_DEPOSIT_FLOP + 0.0005) {
         let helped = false;
         for (const h of helpers) {
           const hFee = Number(BigInt((await tx.paymentInfo(h.pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
           const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
-          if (hFee <= HELPER_MAX_FEE_FLOP && hFree - hFee >= HELPER_KEEP_FLOP) {
+          if (hFee <= HELPER_MAX_FEE_FLOP && hFee < escrow * REFUND_WORTH_RATIO && hFree - hFee >= HELPER_KEEP_FLOP) {
             log(`[Recovery] ${h.role} pays the ~${hFee} FLOP timeout fee so channel ${id.slice(0, 12)}... refunds ${escrow} FLOP to its agent (no transfer between wallets)...`);
             helped = await submitAndFinalize(api, api.tx.computeChannel.timeout(id), h.pair, `[Recovery] timeout via ${h.role}`);
             if (helped) break;
@@ -239,7 +265,7 @@ export async function recoverExpiredChannels(api, pair, history, helpers = []) {
   history.openChannels = stillOpen;
 }
 
-export async function topUpFromHelper(api, target, helpers, history) {
+export async function topUpFromHelper(api, target, helpers, history, mult = null) {
   // Never top up while the target still has an open channel: its escrow comes back by settle or timeout.
   const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
   for (const id of ids) {
@@ -259,22 +285,27 @@ export async function topUpFromHelper(api, target, helpers, history) {
     const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
     // A helper holding a fresh refill (>= 8 FLOP) tops Alpha up to 5 FLOP; otherwise to one session's worth.
     const big = hFree >= HELPER_BIG_TOPUP_AT_FLOP;
-    const goal = big ? ALPHA_BIG_TOPUP_TARGET_FLOP : ALPHA_SESSION_TARGET_FLOP;
     const feeCap = big ? BIG_TOPUP_MAX_FEE_FLOP : TOPUP_MAX_FEE_FLOP;
-    const need = Math.round((goal - targetFree) * 1e4) / 1e4;
-    if (need < TOPUP_MIN_FLOP) continue;
-    const amountPlanck = BigInt(Math.round(need * 1e6)) * (10n ** 12n);
-    const tx = api.tx.balances.transferKeepAlive(target.pair.address, amountPlanck);
-    const feeFlop = Number(BigInt((await tx.paymentInfo(h.pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
-    const keep = EXISTENTIAL_DEPOSIT_FLOP + HELPER_RESCUE_FUND_FLOP;
+    // Price the transfer with a placeholder amount; the fee does not depend on it.
+    const quote = await api.tx.balances.transferKeepAlive(target.pair.address, 10n ** 16n).paymentInfo(h.pair);
+    const feeFlop = Number(BigInt(quote.partialFee.toString()) / (10n ** 15n)) / 1000;
+    let need;
+    if (big) {
+      need = Math.round((ALPHA_BIG_TOPUP_TARGET_FLOP - targetFree) * 1e4) / 1e4;
+      if (need < TOPUP_MIN_FLOP) continue;
+      if (hFree - feeFlop - need < EXISTENTIAL_DEPOSIT_FLOP + HELPER_RESCUE_FUND_FLOP) continue;
+    } else {
+      const plan = bootstrapTopUp({ mult, targetFree, helperFree: hFree, transferFee: feeFlop });
+      if (plan.reason === 'short') log(`[TopUp] ${target.role} is short ${plan.need} FLOP; ${h.role} has ${hFree} and keeps ${plan.keep} to refund a failed session. Not enough to send.`);
+      if (!plan.send) continue;
+      need = plan.send;
+    }
     if (feeFlop > feeCap) {
       log(`[TopUp] ${target.role} is short ${need} FLOP; transfer fee ~${feeFlop} FLOP is above ${feeCap}. Waiting for lower fees.`);
       continue;
     }
-    if (hFree - feeFlop - need < keep) {
-      log(`[TopUp] ${target.role} is short ${need} FLOP; ${h.role} has ${hFree} and keeps ${keep} for rescues. Not enough to send.`);
-      continue;
-    }
+    const amountPlanck = BigInt(Math.round(need * 1e6)) * (10n ** 12n);
+    const tx = api.tx.balances.transferKeepAlive(target.pair.address, amountPlanck);
     log(`[TopUp] ${h.role} sends ${need} FLOP to ${target.role} (fee ~${feeFlop}) so it can open a session...`);
     if (await submitAndFinalize(api, tx, h.pair, `[TopUp] ${h.role} -> ${target.role}`)) return true;
   }
@@ -537,7 +568,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
     const pickAffordable = () => miners.filter(m =>
-      !skippedMiners.has(m.miner) && escrowFor(m) + feeReserveFor(mult) + (item.rescueFund || 0) <= freeFlop
+      !skippedMiners.has(m.miner) && sessionCostFlop(item, mult, escrowFor(m)) <= freeFlop
     );
     let affordable = pickAffordable();
 
@@ -649,7 +680,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
             const raw = await api.query.computeChannel.channels(preparedId);
             const { freeFlop: left } = await getFreeFlop(api, item.pair.address);
             const next = affordable[attempt + 1];
-            if (!raw.isSome && next && escrowFor(next) + feeReserveFor(mult) + (item.rescueFund || 0) <= left) {
+            if (!raw.isSome && next && sessionCostFlop(item, mult, escrowFor(next)) <= left) {
               log(`[DirectSession] [${item.role}] Open was rejected and no channel exists; ${left} FLOP left, trying the next miner.`);
               opened = false;
               preparedId = null;
@@ -742,7 +773,9 @@ export async function runDevnetCycle() {
       // 1d. Delta tops Alpha up to one session's worth when Alpha is short and has no open channel.
       const helpers = addresses.filter(a => a.helper);
       const alphaItem = addresses.find(a => a.role === 'alpha');
-      if (helpers.length && alphaItem) await topUpFromHelper(api, alphaItem, helpers, history);
+      let multNow = null;
+      try { multNow = Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / (10n ** 15n)) / 1000; } catch {}
+      if (helpers.length && alphaItem) await topUpFromHelper(api, alphaItem, helpers, history, multNow);
     }
 
     // 2. Verify On-Chain Agent Registrations
@@ -798,9 +831,11 @@ export async function runDevnetCycle() {
       const alphaRef = addresses.find(a => a.role === 'alpha');
       const alphaFreeNow = alphaRef ? (await getFreeFlop(api, alphaRef.pair.address)).freeFlop : 0;
       for (const item of addresses) {
+        const { freeFlop } = await getFreeFlop(api, item.pair.address);
+        item.maxMult = sessionMaxMult(freeFlop);
+        item.selfRescue = item.maxMult === FUNDED_MAX_FEE_MULTIPLIER;
         if (!item.helper) { sessionWallets.push(item); continue; }
         item.rescueFund = alphaFreeNow >= ALPHA_SELF_SUFFICIENT_FLOP ? 0 : HELPER_RESCUE_FUND_FLOP;
-        const { freeFlop } = await getFreeFlop(api, item.pair.address);
         if (freeFlop < HELPER_RESERVE_REFILL_BELOW_FLOP) sessionWallets.push(item);
         else log(`[DirectSession] [${item.role}] Reserve ${freeFlop} FLOP is full; no session needed.`);
       }
@@ -809,7 +844,7 @@ export async function runDevnetCycle() {
         // Re-attempt faucet immediately after settled spend in case a 10 FLOP refill just unlocked
         for (const item of sessionWallets) {
           const { freeFlop } = await getFreeFlop(api, item.pair.address);
-          if (freeFlop < 5.0) {
+          if (freeFlop < 8.5) {
             const grant = await requestFaucet(item.pair);
             if (grant) await alertStep(() => alerts.grantReceived({ role: item.role, amount: grant.amount, txHash: grant.txHash }));
             await sleep(1500);

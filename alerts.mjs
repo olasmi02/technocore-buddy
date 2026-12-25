@@ -2,15 +2,15 @@
  * Fleet alerts: posts to one GitHub issue when something real happens on testnet, so GitHub emails the owner.
  * The same issue remembers open channels, so a restarted runner can still refund a session it abandoned.
  *
- * Alerts: fees fall below 14x, a stuck channel closes, a paid session settles, a faucet grant arrives.
+ * Alerts: fees fall below 25x, a stuck channel closes, a paid session settles, a faucet grant arrives.
  *
  * The runner starts from a fresh checkout every ~5.5 hours, so the state needed to avoid repeat alerts is kept
  * in a hidden comment in the issue body (editing a body sends no email). Only an issue opened by
  * github-actions[bot] is used, and comments are never read. Nothing here can throw into the worker.
  */
 
-export const FEE_ALERT_BELOW = 14; // below ~14.8x Delta can pay Alpha's timeout fee within its 0.2 FLOP cap
-export const FEE_REARM_ABOVE = 20; // fees must climb back above this before another low-fee alert
+export const FEE_ALERT_BELOW = 25; // Alpha's first session (before any refill) opens at up to 25x
+export const FEE_REARM_ABOVE = 30; // fees must climb back above this before another low-fee alert
 const LATE_GRANT_MIN_RISE_FLOP = 8; // a refill is 10 FLOP; the largest Delta -> Alpha top-up is 5
 const GRANT_DEDUPE_MS = 60 * 60 * 1000;
 const NEVER_OPENED_MS = 60 * 60 * 1000;
@@ -34,7 +34,7 @@ export function feeEvents(state, mult) {
   }
   if (mult >= FEE_ALERT_BELOW) return [];
   state.feeLow = true;
-  return [`**Fees dropped to ${mult.toFixed(1)}x** (alert level: ${FEE_ALERT_BELOW}x).\n\nThe runner is trying the next steps on its own: rescuing Alpha's stuck channel if it is still open, and opening sessions once fees are at 10x or lower.`];
+  return [`**Fees dropped to ${mult.toFixed(1)}x** (alert level: ${FEE_ALERT_BELOW}x).\n\nThe runner is trying on its own: Delta tops Alpha up to one session's worth at today's fee, and Alpha opens a session.`];
 }
 
 // channels: { id: { state, escrow, role } } as read from the chain; free: each wallet's free balance now.
